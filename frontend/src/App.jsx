@@ -36,7 +36,7 @@ export default function App() {
     return (
       <div className="flex flex-col items-center justify-center min-h-screen gap-4 bg-background text-foreground">
         <Loader2 className="h-8 w-8 animate-spin text-primary" />
-        <p className="text-sm text-muted-foreground font-medium tracking-wide">Bootstrapping PixelForge Workspace...</p>
+        <p className="text-sm text-muted-foreground font-medium tracking-wide">Loading your workspace...</p>
       </div>
     );
   }
@@ -58,7 +58,7 @@ export default function App() {
               PixelForge <span className="bg-gradient-to-r from-primary to-purple-400 bg-clip-text text-transparent">Async</span>
             </h1>
             <p className="text-sm sm:text-base text-muted-foreground max-w-[400px]">
-              High-performance asynchronous image processing sandboxed on RabbitMQ pipelines
+              High-performance asynchronous image processing, done right
             </p>
           </div>
 

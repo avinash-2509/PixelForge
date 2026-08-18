@@ -5,6 +5,7 @@ export default (req, res, next) => {
   try {
     const authorizationHeaderString = req.headers.authorization;
     if (!authorizationHeaderString || !authorizationHeaderString.startsWith('Bearer ')) {
+      
       return res.status(401).json({ error: 'Cryptographic authorization header signature missing.' });
     }
 

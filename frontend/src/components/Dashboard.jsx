@@ -84,22 +84,50 @@ export default function Dashboard({ token, username, onLogout }) {
 
     setOriginalFileSize(file.size);
     setUploading(true);
-    const formData = new FormData();
-    formData.append('image', file);
 
     try {
-      const response = await fetch(`${API_URL}/images/upload`, {
+      // 1. Ask our server for a signed upload signature (file does NOT go through us).
+      const signRes = await fetch(`${API_URL}/images/sign-upload`, {
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+      const sign = await signRes.json();
+      if (!signRes.ok) {
+        throw new Error(sign.error || 'Failed to get upload signature.');
+      }
+
+      // 2. Upload the file directly to Cloudinary using that signature.
+      const cloudForm = new FormData();
+      cloudForm.append('file', file);
+      cloudForm.append('api_key', sign.apiKey);
+      cloudForm.append('timestamp', sign.timestamp);
+      cloudForm.append('signature', sign.signature);
+      cloudForm.append('folder', sign.folder);
+
+      const cloudRes = await fetch(
+        `https://api.cloudinary.com/v1_1/${sign.cloudName}/image/upload`,
+        { method: 'POST', body: cloudForm }
+      );
+      const cloudData = await cloudRes.json();
+      if (!cloudRes.ok) {
+        throw new Error(cloudData.error?.message || 'Cloudinary upload failed.');
+      }
+
+      // 3. Send the resulting URL back to our server to save the record.
+      const saveRes = await fetch(`${API_URL}/images/save`, {
         method: 'POST',
         headers: {
+          'Content-Type': 'application/json',
           'Authorization': `Bearer ${token}`
         },
-        body: formData
+        body: JSON.stringify({
+          originalName: file.name,
+          originalUrl: cloudData.secure_url,
+          storageKey: cloudData.public_id,
+        })
       });
-
-      const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(data.error || 'Failed to upload image.');
+      const data = await saveRes.json();
+      if (!saveRes.ok) {
+        throw new Error(data.error || 'Failed to register uploaded image.');
       }
 
       // Reset state for new image workspace
@@ -426,8 +454,8 @@ export default function Dashboard({ token, username, onLogout }) {
               /* Loading Spinner state during upload */
               <div className="flex flex-col items-center justify-center w-full h-[320px] rounded-xl border-2 border-dashed border-primary/20 bg-card/25 text-center p-8 gap-4 shadow-sm animate-pulse">
                 <Loader2 className="h-10 w-10 animate-spin text-primary" />
-                <h3 className="text-base font-semibold">Streaming Asset to Cloudinary</h3>
-                <p className="text-xs text-muted-foreground max-w-[280px]">Direct zero-disk file ingestion bypassing local storage buffers...</p>
+                <h3 className="text-base font-semibold">Uploading Image</h3>
+                <p className="text-xs text-muted-foreground max-w-[280px]">Just a moment while we upload your file...</p>
               </div>
             )}
             {uploadError && (
@@ -625,7 +653,7 @@ export default function Dashboard({ token, username, onLogout }) {
                   {processing ? (
                     <>
                       <Loader2 className="h-4 w-4 animate-spin" />
-                      Queuing in RabbitMQ...
+                      Queuing job...
                     </>
                   ) : (
                     <>
@@ -641,20 +669,20 @@ export default function Dashboard({ token, username, onLogout }) {
                 <h4 className="text-xs font-semibold uppercase tracking-wider text-muted-foreground mb-3">Job Logs & Outputs</h4>
                 
                 {jobStatus === 'idle' && (
-                  <p className="text-xs text-muted-foreground">Adjust settings above and click Process to launch processing queues.</p>
+                  <p className="text-xs text-muted-foreground">Adjust settings above and click Process to get started.</p>
                 )}
 
                 {jobStatus === 'queued' && (
                   <div className="flex items-center gap-3 p-3 rounded-lg border border-purple-500/20 bg-purple-500/5 text-purple-400 text-xs font-medium">
                     <Loader2 className="h-4 w-4 animate-spin text-purple-400" />
-                    <span>Enqueued in CloudAMQP Job Buffer...</span>
+                    <span>Waiting to start...</span>
                   </div>
                 )}
 
                 {jobStatus === 'processing' && (
                   <div className="flex items-center gap-3 p-3 rounded-lg border border-blue-500/20 bg-blue-500/5 text-blue-400 text-xs font-medium">
                     <RefreshCw className="h-4 w-4 animate-spin text-blue-400" />
-                    <span>Processing transforms on Sharp worker thread...</span>
+                    <span>Applying your transformations...</span>
                   </div>
                 )}
 

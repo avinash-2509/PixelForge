@@ -1,8 +1,8 @@
 # PixelForge Async
 
-PixelForge Async is a high-performance, production-ready, asynchronous image-processing web application. By decoupling high-throughput I/O ingestion from heavy CPU-bound image transformations, PixelForge achieves predictable memory usage, flat CPU utilization, and extreme resiliency under load.
+PixelForge Async is an asynchronous image-processing web application. Uploads go straight from the browser to Cloudinary (the server never touches file bytes), and heavier work — cropping, resizing, format/quality transforms — is decoupled from the request/response cycle via a Redis-backed job queue, so a slow or CPU-heavy transform never blocks the API.
 
-The system uses **Express** as the producer web API, **RabbitMQ (CloudAMQP)** as the load-leveling shock-absorber queue, **Sharp (libvips)** running in a isolated **Worker process** as the consumer, **MongoDB** for denormalized single-disk-read metadata storage, and **Cloudinary** for zero-disk asset hosting.
+The system uses **Express** as the API layer, **BullMQ + Redis** as the job queue, **Sharp (libvips)** for image transforms, **MongoDB** for metadata storage, and **Cloudinary** for all binary asset storage.
 
 ---
 
@@ -10,113 +10,103 @@ The system uses **Express** as the producer web API, **RabbitMQ (CloudAMQP)** as
 
 ```mermaid
 graph TD
-    Client[Client Browser] -->|multipart stream| API[Express API Server]
-    API -->|1. Stream upload| Cloudinary[(Cloudinary Storage)]
-    API -->|2. Register Metadata| MongoDB[(MongoDB Metadata)]
-    API -->|3. Enqueue Job Pointer| Queue[RabbitMQ: image_jobs]
-    
-    subgraph Worker Process [Worker Process - worker.js]
-        Consumer[RabbitMQ Consumer] -->|prefetch=1| SharpProcess[Sharp Image Processor]
-        SharpProcess -->|Download Original| FetchOriginal[Fetch Original URL]
-        SharpProcess -->|Transform & Compress| TransformedBuffer[Local Buffer]
+    Client[Client Browser]
+
+    Client -->|1. GET sign-upload| API[Express API]
+    API -->|2. signed params| Client
+    Client -->|3. Direct upload| Cloudinary[(Cloudinary)]
+    Client -->|4. POST save metadata| API
+    API -->|create Image doc| MongoDB[(MongoDB)]
+
+    Client -->|5. POST /:id/transform| API
+    API -->|6. atomic status: processing| MongoDB
+    API -->|7. enqueue job| Redis[(Redis: image_jobs)]
+
+    subgraph Node Process [node server.js - API + Worker, same process]
+        Worker[BullMQ Worker]
     end
-    
-    Queue -->|4. Pull Job| Consumer
-    TransformedBuffer -->|5. Stream Variant| Cloudinary
-    Consumer -->|6. Append Variant & Mark Completed| MongoDB
-    Consumer -->|7. Manual Ack| Queue
-    
-    Client -.->|8. HTTP Short Polling| API
+
+    Redis -->|8. deliver job, concurrency 1| Worker
+    Worker -->|9. fetch original| Cloudinary
+    Worker -->|10. Sharp: crop/resize/format| Worker
+    Worker -->|11. upload variant| Cloudinary
+    Worker -->|12. push variant, status: completed/failed| MongoDB
+
+    Client -.->|13. poll GET /:id every 2s| API
+    Client -->|14. direct download| Cloudinary
 ```
 
 ---
 
-## 💎 Core Architecture & Design Decisions
+## 💎 Architecture & Design Decisions
 
-Every feature of PixelForge Async is architected to avoid common pitfalls in Node.js-based backends under heavy scaling. Below is a comparison of our production-ready design decisions against naive implementations.
+### 1. Ingestion: zero-disk, signed direct upload
+The server never receives file bytes at all. `GET /api/images/sign-upload` returns a short-lived, Cloudinary-signed payload (timestamp + folder, signed server-side with the API secret); the browser then POSTs the file straight to Cloudinary's API. The Express server acts purely as a signer, not a conduit — memory footprint per upload is effectively zero regardless of file size.
 
-### 1. Ingestion: Zero-Disk Streaming
-* **Naive Approach (Before):** Buffering the entire file in RAM using middleware like `multer.memoryStorage()`.
-  * *The Problem:* Uploading a few large images (e.g. 100MB each) concurrently triggers Heap Out-Of-Memory (OOM) server crashes.
-* **PixelForge Approach (After):** Utilizing `busboy` to parse incoming multipart streams and pipe chunks directly to Cloudinary.
-  * *The Solution:* The server acts as a **conduit**, not a buffer. Memory footprint remains at a constant a few KB per stream, regardless of file size ($O(1)$ memory consumption).
+### 2. Queueing: shock absorption via BullMQ
+`POST /:id/transform` validates the request, atomically marks the image `processing` in MongoDB, and pushes a small JSON job (image id, original URL, transform params — never image bytes) onto a BullMQ queue (`image_jobs`, backed by Redis), returning `202 Accepted` immediately. Traffic spikes become queue backlog instead of pileups of concurrent CPU-heavy work.
 
-### 2. Process Isolation: Decoupled API & Worker
-* **Naive Approach (Before):** Running image transformations inline within the Express request handler.
-  * *The Problem:* Node.js is single-threaded. CPU-heavy operations (like resizes and crops via `sharp`) block the event loop, causing all concurrent requests to freeze and time out.
-* **PixelForge Approach (After):** Running the Express API server (`server.js`) and the processing worker (`worker.js`) in separate OS processes.
-  * *The Solution:* The OS scheduler assigns separate CPU slices to each process. The worker can operate at 100% CPU utilization during heavy resizes without blocking request processing on the API.
+### 3. Delivery guarantees: automatic retries with backoff
+Jobs are configured with `attempts: 3` and exponential backoff (3s → 6s → 12s). If a job throws (network blip, Cloudinary hiccup), BullMQ retries it automatically; the image is only marked `failed` once every attempt is exhausted, so transient errors don't surface as false failures to the user.
 
-### 3. Queueing: Shock Absorption
-* **Naive Approach (Before):** Tightly coupling the API requests directly to transformation execution.
-  * *The Problem:* A traffic spike of 1,000 requests causes 1,000 concurrent CPU-heavy operations, leading to database connection drops and server locks.
-* **PixelForge Approach (After):** The API accepts the request, validates the payload bounds, pushes a metadata pointer to RabbitMQ, and returns a `202 Accepted` status within $<20\text{ ms}$.
-  * *The Solution:* Egress rate is decoupled from ingress rate. Traffic spikes are converted into manageable queue backlogs rather than immediate system failures.
+### 4. Data modeling: denormalized schema
+Transformed variants are stored as an embedded array (`variants[]`) inside the parent `Image` document rather than a separate collection. Fetching an image and all of its processed variants resolves in a single read.
 
-### 4. Delivery Guarantees: `prefetch(1)` & Manual Acknowledgment
-* **Naive Approach (Before):** Round-robin dispatching with automatic acknowledgments (`noAck: true`).
-  * *The Problem:* RabbitMQ dumps all pending jobs onto the worker. The worker crashes under memory overload, and all unfinished jobs are lost permanently.
-* **PixelForge Approach (After):** Fetching exactly one job at a time via `channel.prefetch(1)` and using manual acknowledgments (`noAck: false`).
-  * *The Solution:* The worker pulls a message, processes it, saves the status to MongoDB, uploads the variant, and only then acknowledges it. If the worker crashes, RabbitMQ automatically re-queues the message, guaranteeing **at-least-once delivery**.
-
-### 5. Data Modeling: Denormalized Schema
-* **Naive Approach (Before):** Normalizing the database schema where each transformed variant is stored as a row in a separate collection.
-  * *The Problem:* Fetching a user's dashboard of images and variants requires complex JOINs or multiple queries, severely degrading read performance at scale.
-* **PixelForge Approach (After):** Storing variants inside an embedded array (`variants[]`) within the main image document in MongoDB.
-  * *The Solution:* Retrieving a document and all its variants is resolved in a **single disk read**, maximizing throughput and lowering latency.
+### 5. Process topology (current, and its tradeoff)
+The API and the BullMQ worker currently run **in the same Node.js process** (`server.js` imports `worker.js` at boot) — a deliberate choice to keep the app deployable as a single free-tier service, at the cost of the worker and API sharing fault domains (a crash in native image-processing code can, in principle, take down the API too). Splitting them into independent processes is a known, deferred improvement — see [Known Issues](#-known-issues--roadmap) below.
 
 ---
 
 ## 🛠️ Technology Stack
 
 ### Backend
-* **Runtime:** Node.js (ES Modules syntax)
-* **Framework:** Express
+* **Runtime:** Node.js (ES Modules)
+* **Framework:** Express 5
 * **Database:** MongoDB & Mongoose
-* **Message Broker:** RabbitMQ (via CloudAMQP)
-* **Cache/Diagnostic:** Upstash Serverless Redis
-* **Image Processing:** Sharp (libvips C++ binding)
-* **File Processing:** Busboy (multipart stream parsing)
+* **Job Queue:** BullMQ (Redis via `ioredis`)
+* **Image Processing:** Sharp (libvips)
+* **Media Storage:** Cloudinary (direct browser upload + server-side variant upload)
+* **Auth:** JWT (`jsonwebtoken`) + `bcryptjs`
 
 ### Frontend
 * **Build System:** Vite
-* **Library:** React (Single Page Application)
+* **Library:** React 19
 * **Icons:** Lucide React
-* **Styling:** CSS Utilities / Tailwind CSS
+* **Styling:** Tailwind CSS 4
 
 ---
 
 ## 📂 Project Structure
 
 ```
-├── config/                 # Shared infrastructure configurations
-│   ├── cloudamqp.js        # RabbitMQ broker connection
-│   ├── cloudinary.js       # Cloudinary media storage initialization
-│   ├── db.js               # MongoDB Mongoose connection client
-│   └── upstash.js          # Upstash Serverless Redis config & diagnostic pinger
-├── controllers/            # Express request handlers
-│   ├── authController.js   # User registration & JWT authentication
-│   └── imageController.js  # Zero-disk upload stream & RMQ job dispatch
-├── middleware/             # Express middlewares
-│   └── auth.js             # JWT verification & tenant isolation
-├── models/                 # Mongoose schemas
-│   ├── Image.js            # Embedded variant image document structure
-│   └── User.js             # User credentials schema
-├── routes/                 # Express router declarations
-│   ├── authRoutes.js       # Authentication routes
-│   └── imageRoutes.js      # Upload, transform, status & download routes
-├── frontend/               # React + Vite client application
+├── backend/
+│   ├── config/
+│   │   ├── cloudinary.js      # Cloudinary SDK init (from CLOUDINARY_URL)
+│   │   ├── db.js               # MongoDB/Mongoose connection
+│   │   └── queue.js             # BullMQ Queue + Redis connection (producer + shared config)
+│   ├── controllers/
+│   │   ├── authController.js   # Register / login
+│   │   └── imageController.js  # Upload signing, save, list, status, transform/enqueue
+│   ├── middleware/
+│   │   └── auth.js              # JWT verification, attaches req.user.id
+│   ├── models/
+│   │   ├── Image.js             # status enum + embedded variants[]
+│   │   └── User.js
+│   ├── routes/
+│   │   ├── authRoutes.js
+│   │   └── imageRoutes.js
+│   ├── server.js                # API entrypoint — also boots the worker (see above)
+│   ├── worker.js                # BullMQ consumer + Sharp processing pipeline
+│   └── package.json
+├── frontend/
 │   ├── src/
 │   │   ├── components/
-│   │   │   ├── Auth.jsx        # Login & SignUp UI forms
-│   │   │   └── Dashboard.jsx   # Interactive canvas cropper & controls
-│   │   ├── App.jsx             # Entry view state control
-│   │   └── main.jsx            # DOM mounting entrypoint
+│   │   │   ├── Auth.jsx         # Login / register
+│   │   │   └── Dashboard.jsx    # Upload, cropper, transform controls, polling, download
+│   │   ├── App.jsx
+│   │   └── main.jsx
 │   └── package.json
-├── worker.js               # Standalone queue consumer & Sharp processor
-├── server.js               # API Server entry point
-├── package.json            # Backend package manifest
-└── .env.example            # Template for required environment secrets
+└── README.md
 ```
 
 ---
@@ -124,78 +114,61 @@ Every feature of PixelForge Async is architected to avoid common pitfalls in Nod
 ## 🚀 Getting Started
 
 ### Prerequisites
-* **Node.js** (v18 or higher recommended)
-* **MongoDB** (Local instance or MongoDB Atlas URI)
-* **RabbitMQ** (Local instance or CloudAMQP subscription)
-* **Cloudinary Account** (For image storage)
-* **Upstash Redis** (Optional, used for cache configuration)
+* **Node.js** v18+
+* **MongoDB** (local or Atlas)
+* **Redis** with a TCP endpoint (e.g. Upstash's Redis/TCP endpoint — *not* its REST API, which BullMQ can't use)
+* **Cloudinary** account
 
 ### Environment Configuration
-1. Copy the `.env.example` template:
-   ```bash
-   cp .env.example .env
-   ```
-2. Populate the `.env` file with your credentials:
-   ```env
-   PORT=5000
-   DATABASE_URL=mongodb+srv://...
-   CLOUDAMQP_URL=amqps://...
-   CLOUDINARY_URL=cloudinary://...
-   JWT_SECRET=your_secret_signing_key
-   UPSTASH_REDIS_REST_URL=https://...
-   UPSTASH_REDIS_REST_TOKEN=...
-   ```
+
+Backend — create `backend/.env`:
+```env
+PORT=5000
+DATABASE_URL=mongodb+srv://...
+REDIS_URL=rediss://...
+CLOUDINARY_URL=cloudinary://...
+JWT_SECRET=your_secret_signing_key
+```
+
+Frontend — create `frontend/.env` (see `frontend/.env.example`):
+```env
+VITE_API_URL=http://localhost:5000/api
+```
 
 ### Installation
-1. Install dependencies for the **Backend & Worker**:
-   ```bash
-   npm install
-   ```
-2. Install dependencies for the **Frontend**:
-   ```bash
-   cd frontend
-   npm install
-   cd ..
-   ```
+```bash
+cd backend && npm install && cd ..
+cd frontend && npm install && cd ..
+```
 
 ### Running the Application
 
-To run the application locally, you must boot the **API Server**, the **Worker Process**, and the **Vite Dev Server**.
-
-#### Option A: Running in separate terminal windows (Recommended for development)
-1. **API Server:**
-   ```bash
-   npm run dev
-   ```
-2. **Worker Process:**
-   ```bash
-   node worker.js
-   ```
-3. **Frontend Server:**
-   ```bash
-   cd frontend
-   npm run dev
-   ```
-
-#### Option B: Running under PM2 (Recommended for production emulation)
-Install PM2 globally and start both backend threads:
+Backend (API + worker, single process):
 ```bash
-npm install -g pm2
-pm2 start server.js --name "pixelforge-api"
-pm2 start worker.js --name "pixelforge-worker"
+cd backend
+npm run dev      # nodemon server.js
+# or: npm start  # node server.js
+```
+
+Frontend:
+```bash
+cd frontend
+npm run dev
 ```
 
 ---
 
-## 🔮 Future Improvements & Roadmap
+## ⚠️ Known Issues & Roadmap
 
-While PixelForge Async is robust, several design tradeoffs were made for simplicity. The following features are planned for future versions to achieve enterprise-grade security and scalability:
+Honest list of open items, roughly in priority order:
 
-1. **Server-Sent Events (SSE) / WebSockets:** Replacing the current HTTP short polling ($2\text{s}$ interval) on the frontend. By integrating SSE linked to Redis Pub/Sub, the client will receive real-time completions without overhead.
-2. **HttpOnly Cookie JWT Storage:** Storing authentication tokens in secure, `HttpOnly` cookies to protect against token theft via Cross-Site Scripting (XSS) attacks.
-3. **Unbounded Stream Protection:** Setting hard limits on `busboy` (e.g. `fileSize: 25MB`) to reject oversized file streams immediately and prevent Denial of Service (DoS) attempts.
-4. **Decoupled Key Storage (Anti Vendor-Lock):** Storing relative storage paths in the database instead of absolute Cloudinary URLs, and wrapping media delivery behind a CDN proxy (e.g., Cloudflare) to support transparent storage migration.
-5. **RabbitMQ Dead Letter Queue (DLQ):** Implementing a Dead Letter Exchange (DLX) with exponential backoff retries to handle transient processing errors gracefully before failing a job.
-6. **Token Revocation (Blacklisting):** Storing revoked JWTs in Redis with a TTL matching the token's validity duration to ensure logout sessions are invalidated server-side.
-7. **Schema Validation Middleware:** Migrating manual validation logic from inside the controller files to pre-route validation schemas using a library like **Zod** or **Joi**.
-8. **Rate Limiting & Password Security:** Enforcing password complexity validations (length, character mixture) and adding rate limiters (e.g. `express-rate-limit`) on auth endpoints to prevent brute-force attacks.
+1. **Concurrent transform requests race on `Image.status`.** Two `POST /:id/transform` calls on the same image (double-click, duplicate request) enqueue two independent jobs with no coordination; whichever job's worker writes last wins the shared `status` field, which can leave a successfully-processed image marked `failed`. Fix: atomic compare-and-swap (`findOneAndUpdate` with `status: {$ne: 'processing'}`, reject with `409` if already in flight) instead of an unconditional status write.
+2. **Non-idempotent retry uploads leak Cloudinary storage.** The worker's Cloudinary `public_id` includes a timestamp, so a BullMQ retry (which reruns the whole job from scratch) uploads a *new* file rather than overwriting the previous attempt's, orphaning it if the job fails after the upload but before the final DB write. Fix: deterministic `public_id` + `overwrite: true`, plus cleanup on final failure.
+3. **Unbounded frontend polling.** `Dashboard.jsx` polls `GET /:id` every 2s with no max-attempt/timeout guard — a stuck job (e.g. worker crash mid-job) polls forever.
+4. **API and worker share one process.** See design note above — splitting them (or at minimum using BullMQ's sandboxed/child-process processor mode) would isolate a native-code crash in Sharp from taking down the API.
+5. **No automated tests.**
+6. **No rate limiting** on auth endpoints or `sign-upload` (a valid JWT can currently request unlimited signed upload slots).
+7. **JWTs are stored in `localStorage`**, not `HttpOnly` cookies — vulnerable to theft via XSS.
+8. **No request schema validation library** (e.g. Zod/Joi) — validation is manual and inline in controllers.
+
+Items 1 and 2 are actively tracked with drafted fixes, not yet applied.
