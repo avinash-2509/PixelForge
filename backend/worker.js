@@ -145,7 +145,8 @@ const startWorker = async () => {
   });
 
   worker.on('error', (err) => {
-    console.error('[Worker] Worker error:', err.message);
+    const detail = err.errors ? err.errors.map((e) => e.message).join('; ') : err.message;
+    console.error('[Worker] Worker error:', detail || err);
   });
 };
 

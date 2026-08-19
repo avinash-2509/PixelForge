@@ -12,12 +12,19 @@ if (!process.env.REDIS_URL) {
 
 // A single shared connection for the producer side.
 // maxRetriesPerRequest: null is required by BullMQ.
+// family: 0 lets Node try both IPv4 and IPv6 addresses (Happy Eyeballs) instead of
+// picking one — some hosts (e.g. Render) fail to reach Upstash's dual-stack DNS
+// otherwise, which surfaces as an AggregateError with an empty .message.
 export const connection = new IORedis(process.env.REDIS_URL, {
   maxRetriesPerRequest: null,
+  family: 0,
 });
 
 connection.on('connect', () => console.log('[queue] Redis connected (BullMQ).'));
-connection.on('error', (err) => console.error('[queue] Redis connection error:', err.message));
+connection.on('error', (err) => {
+  const detail = err.errors ? err.errors.map((e) => e.message).join('; ') : err.message;
+  console.error('[queue] Redis connection error:', detail || err);
+});
 
 // The name of our job queue. The worker listens on the same name.
 export const IMAGE_QUEUE = 'image_jobs';
