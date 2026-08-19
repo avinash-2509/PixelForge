@@ -6,38 +6,6 @@ The system uses **Express** as the API layer, **BullMQ + Redis** as the job queu
 
 ---
 
-## 🗺️ System Topology
-
-```mermaid
-graph TD
-    Client[Client Browser]
-
-    Client -->|1. GET sign-upload| API[Express API]
-    API -->|2. signed params| Client
-    Client -->|3. Direct upload| Cloudinary[(Cloudinary)]
-    Client -->|4. POST save metadata| API
-    API -->|create Image doc| MongoDB[(MongoDB)]
-
-    Client -->|5. POST /:id/transform| API
-    API -->|6. atomic status: processing| MongoDB
-    API -->|7. enqueue job| Redis[(Redis: image_jobs)]
-
-    subgraph Node Process [node server.js - API + Worker, same process]
-        Worker[BullMQ Worker]
-    end
-
-    Redis -->|8. deliver job, concurrency 1| Worker
-    Worker -->|9. fetch original| Cloudinary
-    Worker -->|10. Sharp: crop/resize/format| Worker
-    Worker -->|11. upload variant| Cloudinary
-    Worker -->|12. push variant, status: completed/failed| MongoDB
-
-    Client -.->|13. poll GET /:id every 2s| API
-    Client -->|14. direct download| Cloudinary
-```
-
----
-
 ## 💎 Architecture & Design Decisions
 
 ### 1. Ingestion: zero-disk, signed direct upload
@@ -53,7 +21,7 @@ Jobs are configured with `attempts: 3` and exponential backoff (3s → 6s → 12
 Transformed variants are stored as an embedded array (`variants[]`) inside the parent `Image` document rather than a separate collection. Fetching an image and all of its processed variants resolves in a single read.
 
 ### 5. Process topology (current, and its tradeoff)
-The API and the BullMQ worker currently run **in the same Node.js process** (`server.js` imports `worker.js` at boot) — a deliberate choice to keep the app deployable as a single free-tier service, at the cost of the worker and API sharing fault domains (a crash in native image-processing code can, in principle, take down the API too). Splitting them into independent processes is a known, deferred improvement — see [Known Issues](#-known-issues--roadmap) below.
+The API and the BullMQ worker currently run **in the same Node.js process** (`server.js` imports `worker.js` at boot) — a deliberate choice to keep the app deployable as a single free-tier service, at the cost of the worker and API sharing fault domains (a crash in native image-processing code can, in principle, take down the API too). Splitting them into independent processes is a known, deferred improvement.
 
 ---
 
@@ -155,20 +123,3 @@ Frontend:
 cd frontend
 npm run dev
 ```
-
----
-
-## ⚠️ Known Issues & Roadmap
-
-Honest list of open items, roughly in priority order:
-
-1. **Concurrent transform requests race on `Image.status`.** Two `POST /:id/transform` calls on the same image (double-click, duplicate request) enqueue two independent jobs with no coordination; whichever job's worker writes last wins the shared `status` field, which can leave a successfully-processed image marked `failed`. Fix: atomic compare-and-swap (`findOneAndUpdate` with `status: {$ne: 'processing'}`, reject with `409` if already in flight) instead of an unconditional status write.
-2. **Non-idempotent retry uploads leak Cloudinary storage.** The worker's Cloudinary `public_id` includes a timestamp, so a BullMQ retry (which reruns the whole job from scratch) uploads a *new* file rather than overwriting the previous attempt's, orphaning it if the job fails after the upload but before the final DB write. Fix: deterministic `public_id` + `overwrite: true`, plus cleanup on final failure.
-3. **Unbounded frontend polling.** `Dashboard.jsx` polls `GET /:id` every 2s with no max-attempt/timeout guard — a stuck job (e.g. worker crash mid-job) polls forever.
-4. **API and worker share one process.** See design note above — splitting them (or at minimum using BullMQ's sandboxed/child-process processor mode) would isolate a native-code crash in Sharp from taking down the API.
-5. **No automated tests.**
-6. **No rate limiting** on auth endpoints or `sign-upload` (a valid JWT can currently request unlimited signed upload slots).
-7. **JWTs are stored in `localStorage`**, not `HttpOnly` cookies — vulnerable to theft via XSS.
-8. **No request schema validation library** (e.g. Zod/Joi) — validation is manual and inline in controllers.
-
-Items 1 and 2 are actively tracked with drafted fixes, not yet applied.
